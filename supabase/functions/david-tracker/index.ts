@@ -69,6 +69,20 @@ async function saveCheck(body: Body) {
   await checked(admin.from('david_checks').upsert({ participant_id: body.participantId, day: body.date, qt_done: body.qtDone, exercise_done: body.exerciseDone, confirmed: body.confirmed, note: body.note, updated_by: managerId, updated_at: new Date().toISOString() }, { onConflict: 'participant_id,day' }))
   return { ok: true }
 }
+// 여러 명을 한 문장으로 저장한다. 하나라도 잘못되면 아무것도 저장하지 않는다.
+async function saveChecks(body: Body) {
+  if (!Array.isArray(body.checks) || !body.checks.length || body.checks.length > 100) throw new Error('한 번에 100명 이하만 확정할 수 있습니다.')
+  const rows = body.checks.map((c: any) => {
+    if (!c || !uuid(c.participantId) || !validDay(c.date) || typeof c.qtDone !== 'boolean' || typeof c.exerciseDone !== 'boolean' || typeof c.confirmed !== 'boolean' || typeof c.note !== 'string' || c.note.length > 300) throw new Error('확인 값이 올바르지 않습니다.')
+    return { participant_id: c.participantId, day: c.date, qt_done: c.qtDone, exercise_done: c.exerciseDone, confirmed: c.confirmed, note: c.note, updated_by: managerId, updated_at: new Date().toISOString() }
+  })
+  if (new Set(rows.map(r => `${r.participant_id}:${r.day}`)).size !== rows.length) throw new Error('같은 기록이 두 번 들어 있습니다.')
+  const ids = [...new Set(rows.map(r => r.participant_id))]
+  const people = await checked(admin.from('david_participants').select('id').in('id', ids)) as any[]
+  if (people.length !== ids.length) throw new Error('참가자를 찾을 수 없습니다.')
+  await checked(admin.from('david_checks').upsert(rows, { onConflict: 'participant_id,day' }))
+  return { ok: true }
+}
 async function linkAlias(body: Body) {
   if (!exactString(body.alias, 60) || !exactString(body.room, 80) || !uuid(body.sourceId) || !['student', 'teacher'].includes(String(body.kind))) throw new Error('이름 연결 값이 올바르지 않습니다.')
   const table = body.kind === 'student' ? 'students' : 'profiles'
@@ -152,6 +166,7 @@ Deno.serve(async req => {
     const result = action === 'dashboard' ? await dashboard()
       : action === 'import' ? await importMessages(body)
       : action === 'save-check' ? await saveCheck(body)
+      : action === 'save-checks' ? await saveChecks(body)
       : action === 'link-alias' ? await linkAlias(body)
       : action === 'move-message' ? await moveMessage(body)
       : null

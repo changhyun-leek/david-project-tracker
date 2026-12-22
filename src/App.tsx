@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
+import { createCheckSaver, saveAll } from './checks'
 import { CalendarDays, Check, CheckCheck, ChevronLeft, ChevronRight, Download, FileUp, LogOut, RefreshCw, ShieldCheck } from 'lucide-react'
 import { api } from './api'
 import { downloadExcel } from './export'
@@ -27,7 +28,10 @@ export function App() {
   const [view, setView] = useState<'today' | 'people' | 'evidence'>('today')
   const [member, setMember] = useState<string | null>(() => rememberedMember())
 
-  async function load() { setData(await api.dashboard()) }
+  const [saver] = useState(() => createCheckSaver(check => api.saveCheck(check), change => setData(d => d && change(d))))
+
+  // 보내는 중인 체크가 끝난 뒤에 조회해야 옛 값이 화면을 덮지 않는다.
+  async function load() { await saver.idle(); setData(await api.dashboard()) }
   useEffect(() => {
     api.hasSession().then(async has => { if (has) { await load(); setSignedIn(true) } }).catch(e => setMessage(e.message))
   }, [])
@@ -49,6 +53,7 @@ export function App() {
       if (!messages.length) throw new Error('프로젝트 기간의 카카오톡 메시지를 찾지 못했습니다.')
       const oldCount = data?.messages.length ?? 0
       for (let i = 0; i < messages.length; i += 500) await api.import(messages.slice(i, i + 500))
+      await saver.idle()
       const refreshed = await api.dashboard()
       setData(refreshed)
       setMessage(`${file.name}: ${messages.length}건 확인, 새 메시지 ${refreshed.messages.length - oldCount}건 반영`)
@@ -63,7 +68,11 @@ export function App() {
     const base = confirmed ? { qtDone: old!.qtDone, exerciseDone: old!.exerciseDone } : { qtDone: auto.qt, exerciseDone: auto.exercise }
     const confirming = confirmed || 'qtDone' in patch || 'exerciseDone' in patch || patch.confirmed === true
     const next: DailyCheck = { participantId: person.id, date: day, ...(confirming ? base : { qtDone: false, exerciseDone: false }), note: old?.note ?? '', ...patch, confirmed: confirming }
-    await run(async () => { await api.saveCheck(next); await load() })
+    try { await saver.submit(old, next) } catch (e) {
+      // 서버에 닿았는지 알 수 없으므로 다시 조회해 맞춘다.
+      await run(load)
+      setMessage(`${person.name} 저장에 실패했습니다. ${e instanceof Error ? e.message : ''}`.trim())
+    }
   }
   async function confirmAll() {
     if (!data) return
@@ -72,7 +81,14 @@ export function App() {
       .filter(t => t.auto.qt || t.auto.exercise)
     if (!targets.length) { setMessage('확정할 자동 판정이 없습니다.'); return }
     await run(async () => {
-      for (const t of targets) await api.saveCheck({ participantId: t.p.id, date: day, qtDone: t.auto.qt, exerciseDone: t.auto.exercise, note: t.old?.note ?? '', confirmed: true })
+      await saver.idle()
+      try {
+        await saveAll(targets.map(t => ({ participantId: t.p.id, date: day, qtDone: t.auto.qt, exerciseDone: t.auto.exercise, note: t.old?.note ?? '', confirmed: true })), api.saveChecks, api.saveCheck)
+      } catch (e) {
+        // 일부만 저장됐을 수 있으므로 서버 상태를 다시 읽는다.
+        await load().catch(() => {})
+        throw e
+      }
       await load(); setMessage(`${dateLabel(day)} 자동 판정 ${targets.length}명을 확정했습니다.`)
     })
   }
@@ -102,7 +118,7 @@ export function App() {
     {message && <div className="notice" role="status">{message}<button onClick={() => setMessage('')}>닫기</button></div>}
     <section className="intro"><div><span className="intro-label">28 DAYS OF GROWTH</span><h2>하루하루, 다시 시작하는 힘</h2><p>말씀과 운동을 각각 확인하세요. 오전 4시 전 게시물은 전날로 묶이며, 날짜는 언제든 바꿀 수 있습니다.</p></div><div className="intro-number"><strong>{data.participants.filter(p => p.active).length}</strong><span>함께하는 사람</span></div></section>
     {unresolved.length > 0 && <section className="unresolved"><h3>이름 확인 필요 <b>{unresolved.length}</b></h3><p>기존 학생·교사 명단에서 사람을 선택하면 같은 톡방의 이전 게시물도 함께 연결됩니다.</p>{unresolved.map(({ room, sender }) => { const id = `${room}\u001f${sender}`; return <div className="alias-row" key={id}><strong>{sender}<small>{room}</small></strong><select value={aliasChoice[id] ?? ''} onChange={e => setAliasChoice({ ...aliasChoice, [id]: e.target.value })}><option value="">명단에서 선택</option>{data.catalog.map(p => <option key={`${p.kind}:${p.id}`} value={`${p.kind}:${p.id}`}>{p.name} · {p.kind === 'student' ? '학생' : '교사'}</option>)}</select><button onClick={() => void link(sender, room)} disabled={!aliasChoice[id] || busy}>연결</button></div> })}</section>}
-    {view === 'today' && <><section className="date-panel"><button aria-label="이전 날짜" disabled={dayIndex === 0} onClick={() => setDay(dates[dayIndex - 1])}><ChevronLeft /></button><div><span>DAY {dayIndex + 1} / 28</span><strong>{dateLabel(day)}</strong></div><button aria-label="다음 날짜" disabled={dayIndex === 27} onClick={() => setDay(dates[dayIndex + 1])}><ChevronRight /></button><input aria-label="날짜 선택" type="date" min={dates[0]} max={dates[27]} value={day} onChange={e => { if (dates.includes(e.target.value)) setDay(e.target.value) }} /></section><section className="stat-grid"><div className="stat complete"><span>완료</span><strong>{totals.complete}</strong></div><div className="stat partial"><span>일부 완료</span><strong>{totals.partial}</strong></div><div className="stat review"><span>확인 필요</span><strong>{totals.review}</strong></div><div className="stat unposted"><span>{statusLabel('unposted', day)}</span><strong>{totals.unposted}</strong></div></section><div className="section-head"><div><h2>참가자 체크</h2><p>사진은 말씀, 영상은 운동으로 자동 표시됩니다. 카톡에서 보고 맞으면 확정하세요.</p></div><div className="filters"><button className="outline" disabled={busy} onClick={() => void confirmAll()}><CheckCheck size={16} /> 자동 판정 모두 확정</button><select value={filter} onChange={e => setFilter(e.target.value as typeof filter)}><option value="all">전체</option><option value="student">학생</option><option value="teacher">교사</option></select><input placeholder="이름 검색" value={query} onChange={e => setQuery(e.target.value)} /></div></div><section className="people-grid">{people.map(p => { const c = findCheck(data, p.id, day); const count = countFor(data, p.id, day); const state = status(c, count); const confirmed = isConfirmed(c); const auto = suggestion(c, kindsFor(data, p.id, day)); const qt = confirmed ? c!.qtDone : auto.qt; const ex = confirmed ? c!.exerciseDone : auto.exercise; return <article className="person-card" key={p.id}><div className="person-top"><div className="avatar">{p.name[0]}</div><div><h3>{p.name}</h3><span>{p.kind === 'student' ? '학생' : '교사'} · 게시물 {count}건</span></div><b className={`badge ${state}`}>{statusLabel(state, day)}</b></div><div className="check-row"><button className={qt ? (confirmed ? 'checked' : 'auto') : ''} disabled={busy} onClick={() => void updateCheck(p, { qtDone: !qt })}><Check size={16} /> 말씀 {qt ? (confirmed ? '완료' : `(${fromLabel[auto.qtFrom]})`) : '확인'}</button><button className={ex ? (confirmed ? 'checked' : 'auto') : ''} disabled={busy} onClick={() => void updateCheck(p, { exerciseDone: !ex })}><Check size={16} /> 운동 {ex ? (confirmed ? '완료' : `(${fromLabel[auto.exerciseFrom]})`) : '확인'}</button></div>{!confirmed && (auto.qt || auto.exercise) && <button className="confirm-one" disabled={busy} onClick={() => void updateCheck(p, { confirmed: true })}><CheckCheck size={15} /> 이대로 확정</button>}<input className="note" key={`${p.id}:${day}:${c?.updatedAt ?? ''}`} defaultValue={c?.note ?? ''} placeholder="관리자 메모 (입력 후 포커스 이동으로 저장)" onBlur={e => { if (e.target.value !== (c?.note ?? '')) void updateCheck(p, { note: e.target.value }) }} /></article> })}</section></>}
+    {view === 'today' && <><section className="date-panel"><button aria-label="이전 날짜" disabled={dayIndex === 0} onClick={() => setDay(dates[dayIndex - 1])}><ChevronLeft /></button><div><span>DAY {dayIndex + 1} / 28</span><strong>{dateLabel(day)}</strong></div><button aria-label="다음 날짜" disabled={dayIndex === 27} onClick={() => setDay(dates[dayIndex + 1])}><ChevronRight /></button><input aria-label="날짜 선택" type="date" min={dates[0]} max={dates[27]} value={day} onChange={e => { if (dates.includes(e.target.value)) setDay(e.target.value) }} /></section><section className="stat-grid"><div className="stat complete"><span>완료</span><strong>{totals.complete}</strong></div><div className="stat partial"><span>일부 완료</span><strong>{totals.partial}</strong></div><div className="stat review"><span>확인 필요</span><strong>{totals.review}</strong></div><div className="stat unposted"><span>{statusLabel('unposted', day)}</span><strong>{totals.unposted}</strong></div></section><div className="section-head"><div><h2>참가자 체크</h2><p>사진은 말씀, 영상은 운동으로 자동 표시됩니다. 카톡에서 보고 맞으면 확정하세요.</p></div><div className="filters"><button className="outline" disabled={busy} onClick={() => void confirmAll()}><CheckCheck size={16} /> 자동 판정 모두 확정</button><select value={filter} onChange={e => setFilter(e.target.value as typeof filter)}><option value="all">전체</option><option value="student">학생</option><option value="teacher">교사</option></select><input placeholder="이름 검색" value={query} onChange={e => setQuery(e.target.value)} /></div></div><section className="people-grid">{people.map(p => { const c = findCheck(data, p.id, day); const count = countFor(data, p.id, day); const state = status(c, count); const confirmed = isConfirmed(c); const auto = suggestion(c, kindsFor(data, p.id, day)); const qt = confirmed ? c!.qtDone : auto.qt; const ex = confirmed ? c!.exerciseDone : auto.exercise; return <article className="person-card" key={p.id}><div className="person-top"><div className="avatar">{p.name[0]}</div><div><h3>{p.name}</h3><span>{p.kind === 'student' ? '학생' : '교사'} · 게시물 {count}건</span></div><b className={`badge ${state}`}>{statusLabel(state, day)}</b></div><div className="check-row"><button className={qt ? (confirmed ? 'checked' : 'auto') : ''} disabled={busy} onClick={() => void updateCheck(p, { qtDone: !qt })}><Check size={16} /> 말씀 {qt ? (confirmed ? '완료' : `(${fromLabel[auto.qtFrom]})`) : '확인'}</button><button className={ex ? (confirmed ? 'checked' : 'auto') : ''} disabled={busy} onClick={() => void updateCheck(p, { exerciseDone: !ex })}><Check size={16} /> 운동 {ex ? (confirmed ? '완료' : `(${fromLabel[auto.exerciseFrom]})`) : '확인'}</button></div>{!confirmed && (auto.qt || auto.exercise) && <button className="confirm-one" disabled={busy} onClick={() => void updateCheck(p, { confirmed: true })}><CheckCheck size={15} /> 이대로 확정</button>}<input className="note" readOnly={busy} key={`${p.id}:${day}:${c?.updatedAt ?? ''}`} defaultValue={c?.note ?? ''} placeholder="관리자 메모 (입력 후 포커스 이동으로 저장)" onBlur={e => { if (e.target.value !== (c?.note ?? '')) void updateCheck(p, { note: e.target.value }) }} /></article> })}</section></>}
     {view === 'people' && <><div className="section-head"><div><h2>28일 전체 현황</h2><p>이름을 눌러 날짜별 상태를 확인하고 수정할 수 있습니다.</p></div><div className="filters"><select value={filter} onChange={e => setFilter(e.target.value as typeof filter)}><option value="all">전체</option><option value="student">학생만</option><option value="teacher">교사만</option></select><input placeholder="이름 검색" value={query} onChange={e => setQuery(e.target.value)} /></div></div><section className="progress-list">{people.map(p => { const completed = dates.filter(d => { const c = findCheck(data, p.id, d); return isConfirmed(c) && c!.qtDone && c!.exerciseDone }).length; return <article key={p.id}><div className="progress-person"><strong>{p.name}</strong><small>{p.kind === 'student' ? '학생' : '교사'}</small><b>{completed} / 28일</b></div><div className="progress-track"><div style={{ width: `${completed / 28 * 100}%` }} /></div><div className="day-dots">{dates.map((d, i) => <button key={d} title={`${dateLabel(d)} · ${statusLabel(status(findCheck(data, p.id, d), countFor(data, p.id, d)), d)}`} className={status(findCheck(data, p.id, d), countFor(data, p.id, d))} onClick={() => { setDay(d); setView('today') }}>{i + 1}</button>)}</div></article> })}</section></>}
     {view === 'evidence' && <>
       <div className="section-head"><div><h2>가져온 게시물</h2><p>이름 연결과 적용 날짜를 직접 수정할 수 있습니다.</p></div><button className="outline" onClick={() => void run(load)}><RefreshCw size={16} /> 새로고침</button></div>
@@ -111,7 +127,7 @@ export function App() {
         return <article key={m.fingerprint}>
           <div className="evidence-icon">{mediaLabels[m.mediaKind]}</div>
           <div className="evidence-main"><strong>{linked?.name ?? m.sender}</strong><span>{displayTime(m.sentAt)} · {m.room} · 원래 표시명 {m.sender}</span><p>{m.excerpt}</p></div>
-          <select aria-label={`${m.sender} 이름 연결`} value={linked ? `${linked.kind}:${linked.sourceId}` : ''} disabled={busy} onChange={e => { const [kind, sourceId] = e.target.value.split(':') as [CatalogPerson['kind'], string]; void run(async () => { await api.linkAlias(m.sender, m.room, kind, sourceId); await load() }) }}><option value="">이름 확인 필요</option>{data.catalog.map(p => <option key={`${p.kind}:${p.id}`} value={`${p.kind}:${p.id}`}>{p.name} · {p.kind === 'student' ? '학생' : '교사'}</option>)}</select>
+          <select aria-label={`${m.sender} 이름 연결`} value={linked ? `${linked.kind}:${linked.sourceId}` : ''} disabled={busy} onChange={e => { if (!e.target.value) return; const [kind, sourceId] = e.target.value.split(':') as [CatalogPerson['kind'], string]; void run(async () => { await api.linkAlias(m.sender, m.room, kind, sourceId); await load() }) }}><option value="">이름 확인 필요</option>{data.catalog.map(p => <option key={`${p.kind}:${p.id}`} value={`${p.kind}:${p.id}`}>{p.name} · {p.kind === 'student' ? '학생' : '교사'}</option>)}</select>
           <select aria-label={`${m.sender} 게시물 적용 날짜`} value={m.assignedDate} disabled={busy} onChange={e => void run(async () => { await api.moveMessage(m.fingerprint, e.target.value); await load() })}>{dates.map(d => <option key={d} value={d}>{dateLabel(d)}</option>)}</select>
         </article>
       })}</section>

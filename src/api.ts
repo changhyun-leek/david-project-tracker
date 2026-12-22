@@ -30,6 +30,13 @@ export const api = {
   dashboard(): Promise<Dashboard> { return invoke('david-tracker', 'dashboard') },
   import(messages: Evidence[]): Promise<{ received: number }> { return invoke('david-tracker', 'import', { messages }) },
   saveCheck(check: DailyCheck): Promise<{ ok: true }> { return invoke('david-tracker', 'save-check', check) },
+  // 일괄 저장을 모르는 이전 서버면 false를 돌려준다. 부르는 쪽에서 한 명씩 보낸다.
+  async saveChecks(checks: DailyCheck[]): Promise<boolean> {
+    try { await invoke('david-tracker', 'save-checks', { checks }); return true } catch (e) {
+      if (e instanceof Error && e.message === '지원하지 않는 작업입니다.') return false
+      throw e
+    }
+  },
   linkAlias(alias: string, room: string, kind: Kind, sourceId: string): Promise<{ ok: true }> { return invoke('david-tracker', 'link-alias', { alias, room, kind, sourceId }) },
   memberView(name: string): Promise<MemberView> { return invoke('david-tracker', 'member-view', { name }) },
   memberCheck(name: string, date: string, selfQt: boolean, selfExercise: boolean): Promise<{ ok: true }> { return invoke('david-tracker', 'member-check', { name, date, selfQt, selfExercise }) },
